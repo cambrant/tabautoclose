@@ -457,3 +457,73 @@ test("tabCleanUp removes stale tracked tabs when close fails because the tab is 
   assert.deepEqual(removedTabIds, [41]);
   assert.equal(background.getTrackedTabStatesForTests().has(41), false);
 });
+
+test("tabCleanUp looks up the container even when the current rule lists need none", async () => {
+  // A pass keeps its own rule object while settings reload underneath it.
+  // If the reloaded rule lists contain no container rules, the lookup must
+  // still run, or a tab in a container is treated as being in none.
+  const removedTabIds = [];
+
+  global.browser = {
+    bookmarks: {
+      create() {
+        return Promise.resolve();
+      },
+    },
+    contextualIdentities: {
+      get(cookieStoreId) {
+        if (cookieStoreId === "firefox-container-1") {
+          return Promise.resolve({ name: "Personal" });
+        }
+        return Promise.reject(new Error("not a container"));
+      },
+    },
+    tabs: {
+      remove(tabId) {
+        removedTabIds.push(tabId);
+        return Promise.resolve();
+      },
+      get() {
+        return Promise.reject(new Error("unexpected tabs.get"));
+      },
+    },
+  };
+
+  const [noContainerRule] = background.parseIntervalRules("60,", "example");
+
+  background.configureRuntimeForTests({
+    autostart: true,
+    runtimeStateSeeded: true,
+    closeThreshold: 0,
+    parsedIgnoreRules: [],
+    parsedIntervalRules: [],
+  });
+
+  background.upsertTabState({
+    id: 51,
+    windowId: 1,
+    url: "https://contained.example",
+    active: false,
+    cookieStoreId: "firefox-container-1",
+  }, { lastActivatedAt: 1000 });
+  background.upsertTabState({
+    id: 52,
+    windowId: 1,
+    url: "https://uncontained.example",
+    active: false,
+    cookieStoreId: "firefox-default",
+  }, { lastActivatedAt: 1000 });
+
+  const originalNow = Date.now;
+  Date.now = () => 100000;
+
+  try {
+    await background.tabCleanUp(noContainerRule);
+  } finally {
+    Date.now = originalNow;
+    delete global.browser;
+  }
+
+  assert.deepEqual(removedTabIds, [52]);
+  assert.equal(background.getTrackedTabStatesForTests().has(51), true);
+});

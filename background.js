@@ -247,13 +247,6 @@ function parseIntervalRules(
   return intervalRules;
 }
 
-function rulesRequireContainerNames() {
-  return (
-    parsedIgnoreRules.some((rule) => rule.requiresContainerName) ||
-    parsedIntervalRules.some((rule) => rule.requiresContainerName)
-  );
-}
-
 async function getContainerNameFromCookieStoreId(cookieStoreId) {
   if (!browser.contextualIdentities) {
     return null;
@@ -384,10 +377,6 @@ function upsertTabState(tab, patch = {}) {
 
 async function ensureContainerNameForState(state) {
   if (state === null || typeof state === "undefined") {
-    return null;
-  }
-
-  if (!rulesRequireContainerNames()) {
     return null;
   }
 
