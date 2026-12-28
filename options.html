@@ -1,7 +1,7 @@
 <!doctype html>
 <html>
   <head>
-    <title>options</title>
+    <title>Tab AutoClose options</title>
     <style>
       body {
         padding: 3px;
@@ -176,7 +176,7 @@
     <fieldset>
       <legend>
         <b>Close Rules </b>
-        <abbr title="Stored as the existing paired rule strings; comments are preserved as comment lines.">(?)</abbr>
+        <abbr title="A tab is closed when it matches the tab group and URL patterns and has not been active for the interval (in seconds). An empty tab group matches tabs that are not in a group. Every Chrome profile has its own rules.">(?)</abbr>
       </legend>
       <div class="rule-section">
         <div id="close-rules" class="rule-grid"></div>
@@ -196,17 +196,17 @@
     <fieldset>
       <legend>
         <b>Ignore Rules</b>
-        <abbr title="Ignore by container or URL using the existing stored rule strings.">(?)</abbr>
+        <abbr title="Tabs in a matching tab group, or with a matching URL, are never closed.">(?)</abbr>
       </legend>
       <div class="rule-section">
-        <b>Ignore Containers</b>
+        <b>Ignore Tab Groups</b>
         <div id="ignore-container-rules" class="rule-grid"></div>
         <div class="rule-section-header">
           <button
             id="addrule-ignore-container"
             class="rule-btn"
             type="button"
-            aria-label="Add ignore container rule"
+            aria-label="Add ignore tab group rule"
           >+</button>
         </div>
       </div>

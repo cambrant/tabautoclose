@@ -1,13 +1,44 @@
-/* global browser */
+/* global chrome */
 
 const IS_NODE_TEST =
   typeof module !== "undefined" &&
   typeof module.exports !== "undefined";
 
+// Chrome has no containers. A Chrome profile takes their place: each profile
+// runs its own copy of this extension with its own settings. Inside a profile,
+// the rules' container column matches the title of the tab's tab group, and an
+// empty container regex matches tabs that are not in a group. The storage keys
+// keep their Firefox names so a configuration exported there imports as-is.
+
+const TAB_GROUP_ID_NONE = -1;
+const BOOKMARK_FOLDER_OTHER = "2";
+// Firefox's built-in bookmark folders and their Chrome counterparts, so an
+// imported Firefox configuration keeps saving bookmarks.
+const FIREFOX_BOOKMARK_FOLDERS = {
+  menu________: "2",
+  toolbar_____: "1",
+  unfiled_____: "2",
+  mobile______: "3",
+};
+const ALL_WINDOW_TYPES = ["normal", "popup", "panel", "app", "devtools"];
+
+// The service worker is stopped whenever it is idle, so timers live in
+// chrome.alarms. An alarm only wakes the worker; requestCleanupRun() makes
+// sure that cleanup passes never overlap.
+const CLEANUP_ALARM_PREFIX = "cleanup:";
+const RECONCILE_ALARM = "reconcile";
+const RECONCILIATION_PERIOD_MINUTES = 5;
+const MIN_ALARM_PERIOD_MINUTES = 0.5;
+
+// Tabs opened by the Workspaces import are placeholder pages that hold the
+// real URL until the tab is viewed. Rules and bookmarks use that real URL.
+const PLACEHOLDER_PREFIX = "data:text/html,";
+const PLACEHOLDER_URL_PATTERN =
+  /<script>var u=("(?:[^"\\]|\\.)*");function go\(\)/;
+const PLACEHOLDER_SCHEMES = ["http:", "https:", "ftp:"];
+
 let closeThreshold = 7;
-let saveFolder = "unfiled_____";
-let cleanupIntervalIds = [];
-let reconciliationIntervalId = null;
+let saveFolder = BOOKMARK_FOLDER_OTHER;
 let autostart = false;
 let closeAllMatching = false;
 let closeActive = false;
@@ -16,12 +47,15 @@ let closePinned = false;
 let debug = false;
 
 const tabStates = new Map();
-const containerNameCache = new Map();
+const groupTitleCache = new Map();
+const windowTypes = new Map();
 let parsedIgnoreRules = [];
 let parsedIntervalRules = [];
 let runtimeStateSeeded = false;
-let tabEventListenersRegistered = false;
 let runtimeStarted = false;
+let cleanupRunInFlight = false;
+const queuedCleanupRuleIndexes = new Set();
+let settingsApplied = Promise.resolve();
 const SETTINGS_INITIALIZED_FALLBACK_KEYS = [
   "closeThreshold",
   "saveFolder",
@@ -35,8 +69,6 @@ const SETTINGS_INITIALIZED_FALLBACK_KEYS = [
   "ignorerules_url_regex",
   "ignorerules_container_regex",
 ];
-
-const RECONCILIATION_INTERVAL_MS = 5 * 60 * 1000;
 
 function debugLog(message, details) {
   if (!debug) {
@@ -53,19 +85,16 @@ function debugLog(message, details) {
   }
 }
 
-function updateBadge(text, color) {
-  browser.browserAction.setBadgeText({
-    text,
-  });
-  browser.browserAction.setBadgeBackgroundColor({
-    color,
-  });
+function updateBadge(text, color, title = "Tab AutoClose: click to turn on or off") {
+  chrome.action.setBadgeText({ text });
+  chrome.action.setBadgeBackgroundColor({ color });
+  chrome.action.setTitle({ title });
 }
 
 async function setToStorage(id, value) {
   let obj = {};
   obj[id] = value;
-  return browser.storage.local.set(obj);
+  return chrome.storage.local.set(obj);
 }
 
 function coerceStoredValue(type, value) {
@@ -96,7 +125,7 @@ function coerceStoredValue(type, value) {
 }
 
 async function getFromStorage(type, id, fallback) {
-  let tmp = await browser.storage.local.get(id);
+  let tmp = await chrome.storage.local.get(id);
   const coercedValue = coerceStoredValue(type, tmp[id]);
 
   if (typeof coercedValue !== "undefined") {
@@ -112,7 +141,7 @@ async function getFromStorage(type, id, fallback) {
 }
 
 async function getDebugFromStorage() {
-  const tmp = await browser.storage.local.get("debug");
+  const tmp = await chrome.storage.local.get("debug");
 
   if (tmp.debug === true) {
     return true;
@@ -126,14 +155,14 @@ async function getDebugFromStorage() {
 }
 
 async function getSettingsInitializedFromStorage() {
-  const tmp = await browser.storage.local.get("settingsInitialized");
+  const tmp = await chrome.storage.local.get("settingsInitialized");
   const initialized = coerceStoredValue("boolean", tmp.settingsInitialized);
 
   if (initialized === true) {
     return true;
   }
 
-  const legacyConfig = await browser.storage.local.get(
+  const legacyConfig = await chrome.storage.local.get(
     SETTINGS_INITIALIZED_FALLBACK_KEYS,
   );
 
@@ -142,47 +171,68 @@ async function getSettingsInitializedFromStorage() {
   );
 }
 
-function clearCleanupIntervals() {
-  cleanupIntervalIds.forEach((id) => {
-    clearInterval(id);
-  });
-  cleanupIntervalIds = [];
-}
-
-function clearReconciliationInterval() {
-  if (reconciliationIntervalId !== null) {
-    clearInterval(reconciliationIntervalId);
-    reconciliationIntervalId = null;
+function normalizeSaveFolder(folderId) {
+  if (Object.prototype.hasOwnProperty.call(FIREFOX_BOOKMARK_FOLDERS, folderId)) {
+    return FIREFOX_BOOKMARK_FOLDERS[folderId];
   }
+
+  return folderId;
 }
 
-function stopAllScheduledWork() {
-  clearCleanupIntervals();
-  clearReconciliationInterval();
+function effectiveTabUrl(url) {
+  if (typeof url !== "string") {
+    return "";
+  }
+
+  if (!url.startsWith(PLACEHOLDER_PREFIX)) {
+    return url;
+  }
+
+  try {
+    const html = decodeURIComponent(url.slice(PLACEHOLDER_PREFIX.length));
+    const match = PLACEHOLDER_URL_PATTERN.exec(html);
+
+    if (match === null) {
+      return url;
+    }
+
+    const realUrl = JSON.parse(match[1]);
+
+    if (
+      typeof realUrl === "string" &&
+      PLACEHOLDER_SCHEMES.includes(new URL(realUrl).protocol)
+    ) {
+      return realUrl;
+    }
+  } catch (e) {
+    // Not one of our placeholders after all.
+  }
+
+  return url;
 }
 
 function parseIgnoreRules(
-  ignorerulesStr_container_regexs,
+  ignorerulesStr_group_regexs,
   ignorerulesStr_url_regexs,
 ) {
   const ignoreRules = [];
-  const containerRegexes = ignorerulesStr_container_regexs.split("\n");
+  const groupRegexes = ignorerulesStr_group_regexs.split("\n");
   const urlRegexes = ignorerulesStr_url_regexs.split("\n");
 
-  for (let i = 0; i < containerRegexes.length && i < urlRegexes.length; i++) {
+  for (let i = 0; i < groupRegexes.length && i < urlRegexes.length; i++) {
     try {
-      const left = containerRegexes[i].trim();
+      const left = groupRegexes[i].trim();
       const right = urlRegexes[i].trim();
 
       if (!left.startsWith("#") && !right.startsWith("#")) {
-        const containerNameMatcher = left === "" ? null : new RegExp(left);
+        const groupTitleMatcher = left === "" ? null : new RegExp(left);
         const urlMatcher = right === "" ? null : new RegExp(right);
 
-        if (containerNameMatcher !== null || urlMatcher !== null) {
+        if (groupTitleMatcher !== null || urlMatcher !== null) {
           ignoreRules.push({
-            containerNameMatcher,
+            groupTitleMatcher,
             urlMatcher,
-            requiresContainerName: containerNameMatcher !== null,
+            requiresGroupTitle: groupTitleMatcher !== null,
           });
         }
       }
@@ -195,21 +245,21 @@ function parseIgnoreRules(
 }
 
 function parseIntervalRules(
-  intervalrulesStr_seconds_and_container_regexs,
+  intervalrulesStr_seconds_and_group_regexs,
   intervalrulesStr_url_regexs,
 ) {
   const intervalRules = [];
-  const timeMsAndContainerRegexes =
-    intervalrulesStr_seconds_and_container_regexs.split("\n");
+  const timeMsAndGroupRegexes =
+    intervalrulesStr_seconds_and_group_regexs.split("\n");
   const urlRegexes = intervalrulesStr_url_regexs.split("\n");
 
   for (
     let i = 0;
-    i < timeMsAndContainerRegexes.length && i < urlRegexes.length;
+    i < timeMsAndGroupRegexes.length && i < urlRegexes.length;
     i++
   ) {
     try {
-      let left = timeMsAndContainerRegexes[i].trim();
+      let left = timeMsAndGroupRegexes[i].trim();
       let right = urlRegexes[i].trim();
 
       if (
@@ -234,9 +284,9 @@ function parseIntervalRules(
 
         intervalRules.push({
           minIdleTimeMilliSecs,
-          containerNameMatcher: left === "" ? null : new RegExp(left),
+          groupTitleMatcher: left === "" ? null : new RegExp(left),
           urlMatcher: new RegExp(right),
-          requiresContainerName: true,
+          requiresGroupTitle: true,
         });
       }
     } catch (e) {
@@ -247,56 +297,55 @@ function parseIntervalRules(
   return intervalRules;
 }
 
-function rulesRequireContainerNames() {
-  return (
-    parsedIgnoreRules.some((rule) => rule.requiresContainerName) ||
-    parsedIntervalRules.some((rule) => rule.requiresContainerName)
-  );
-}
-
-async function getContainerNameFromCookieStoreId(cookieStoreId) {
-  if (!browser.contextualIdentities) {
+async function getGroupTitleFromGroupId(groupId) {
+  if (typeof groupId !== "number" || groupId === TAB_GROUP_ID_NONE) {
     return null;
   }
 
   try {
-    const contextualIdentity =
-      await browser.contextualIdentities.get(cookieStoreId);
-    return contextualIdentity.name;
+    const group = await chrome.tabGroups.get(groupId);
+    return typeof group.title === "string" ? group.title : "";
   } catch (e) {
-    // Not inside a named container.
+    // The group is gone, so the tab is no longer in it.
   }
 
   return null;
 }
 
-async function getCachedContainerName(cookieStoreId) {
-  if (!containerNameCache.has(cookieStoreId)) {
-    containerNameCache.set(
-      cookieStoreId,
-      await getContainerNameFromCookieStoreId(cookieStoreId),
-    );
+async function getCachedGroupTitle(groupId) {
+  if (!groupTitleCache.has(groupId)) {
+    groupTitleCache.set(groupId, await getGroupTitleFromGroupId(groupId));
   }
 
-  return containerNameCache.get(cookieStoreId);
+  return groupTitleCache.get(groupId);
+}
+
+function windowTypeOf(tab) {
+  if (typeof tab.windowType === "string") {
+    return tab.windowType;
+  }
+
+  return windowTypes.get(tab.windowId) || "normal";
+}
+
+function groupIdOf(tab) {
+  return typeof tab.groupId === "number" ? tab.groupId : TAB_GROUP_ID_NONE;
 }
 
 function buildTabState(tab) {
   const now = Date.now();
-  const cookieStoreId =
-    typeof tab.cookieStoreId === "string" ? tab.cookieStoreId : "";
 
   return {
     id: tab.id,
     windowId: tab.windowId,
-    windowType: tab.windowType || "normal",
-    url: typeof tab.url === "string" ? tab.url : "",
+    windowType: windowTypeOf(tab),
+    url: effectiveTabUrl(tab.url),
     title: typeof tab.title === "string" ? tab.title : "",
     active: tab.active === true,
     audible: tab.audible === true,
     pinned: tab.pinned === true,
-    cookieStoreId,
-    containerName: null,
+    groupId: groupIdOf(tab),
+    groupTitle: null,
     lastActivatedAt: tab.active
       ? now
       : typeof tab.lastAccessed === "number"
@@ -316,9 +365,10 @@ function mergeTabState(existingState, patch) {
       active: patch.active === true,
       audible: patch.audible === true,
       pinned: patch.pinned === true,
-      cookieStoreId: patch.cookieStoreId || "",
-      containerName:
-        typeof patch.containerName === "undefined" ? null : patch.containerName,
+      groupId:
+        typeof patch.groupId === "number" ? patch.groupId : TAB_GROUP_ID_NONE,
+      groupTitle:
+        typeof patch.groupTitle === "undefined" ? null : patch.groupTitle,
       lastActivatedAt:
         typeof patch.lastActivatedAt === "number" ? patch.lastActivatedAt : 0,
     };
@@ -345,14 +395,13 @@ function upsertTabState(tab, patch = {}) {
     ? mergeTabState(existingState, {
         id: tab.id,
         windowId: tab.windowId,
-        windowType: tab.windowType || "normal",
-        url: typeof tab.url === "string" ? tab.url : "",
+        windowType: windowTypeOf(tab),
+        url: effectiveTabUrl(tab.url),
         title: typeof tab.title === "string" ? tab.title : "",
         active: tab.active === true,
         audible: tab.audible === true,
         pinned: tab.pinned === true,
-        cookieStoreId:
-          typeof tab.cookieStoreId === "string" ? tab.cookieStoreId : "",
+        groupId: groupIdOf(tab),
         ...patch,
       })
     : mergeTabState(null, {
@@ -362,10 +411,10 @@ function upsertTabState(tab, patch = {}) {
 
   if (
     existingState &&
-    nextState.cookieStoreId !== existingState.cookieStoreId &&
-    typeof patch.containerName === "undefined"
+    nextState.groupId !== existingState.groupId &&
+    typeof patch.groupTitle === "undefined"
   ) {
-    nextState.containerName = null;
+    nextState.groupTitle = null;
   }
 
   tabStates.set(tab.id, nextState);
@@ -382,31 +431,27 @@ function upsertTabState(tab, patch = {}) {
   return nextState;
 }
 
-async function ensureContainerNameForState(state) {
+async function ensureGroupTitleForState(state) {
   if (state === null || typeof state === "undefined") {
     return null;
   }
 
-  if (!rulesRequireContainerNames()) {
-    return null;
-  }
+  const groupTitle = await getCachedGroupTitle(state.groupId);
 
-  const containerName = await getCachedContainerName(state.cookieStoreId);
-
-  if (state.containerName !== containerName) {
+  if (state.groupTitle !== groupTitle) {
     tabStates.set(state.id, {
       ...state,
-      containerName,
+      groupTitle,
     });
   }
 
-  return containerName;
+  return groupTitle;
 }
 
-async function refreshTrackedTab(tabId, reason = "refresh") {
+async function refreshTrackedTab(tabId, reason = "refresh", carriedState) {
   try {
-    const previousState = tabStates.get(tabId);
-    const tab = await browser.tabs.get(tabId);
+    const previousState = carriedState || tabStates.get(tabId);
+    const tab = await chrome.tabs.get(tabId);
     const state = upsertTabState(
       tab,
       previousState
@@ -453,8 +498,17 @@ function markTabActive(tabId, windowId, activatedAt = Date.now()) {
   }
 }
 
+async function seedWindowTypes() {
+  const windows = await chrome.windows.getAll({ windowTypes: ALL_WINDOW_TYPES });
+  windowTypes.clear();
+  windows.forEach((win) => {
+    windowTypes.set(win.id, win.type);
+  });
+}
+
 async function seedRuntimeState() {
-  const existingTabs = await browser.tabs.query({});
+  await seedWindowTypes();
+  const existingTabs = await chrome.tabs.query({});
   tabStates.clear();
 
   existingTabs.forEach((tab) => {
@@ -486,42 +540,36 @@ async function ensureRuntimeStarted() {
     throw e;
   }
 
-  if (!tabEventListenersRegistered) {
-    registerTabEventListeners();
-    tabEventListenersRegistered = true;
-  }
-
   runtimeStarted = true;
 }
 
-function matchesRuleContainer(rule, containerName) {
-  if (rule.containerNameMatcher === null) {
-    return containerName === null;
+function matchesRuleGroup(rule, groupTitle) {
+  if (rule.groupTitleMatcher === null) {
+    return groupTitle === null;
   }
 
-  if (containerName === null) {
+  if (groupTitle === null) {
     return false;
   }
 
-  return rule.containerNameMatcher.test(containerName);
+  return rule.groupTitleMatcher.test(groupTitle);
 }
 
 async function isIgnoredTab(state) {
   for (const rule of parsedIgnoreRules) {
-    const containerName = rule.requiresContainerName
-      ? await ensureContainerNameForState(state)
+    const groupTitle = rule.requiresGroupTitle
+      ? await ensureGroupTitleForState(state)
       : null;
-    const matchesContainer =
-      !rule.requiresContainerName ||
-      matchesRuleContainer(rule, containerName);
+    const matchesGroup =
+      !rule.requiresGroupTitle || matchesRuleGroup(rule, groupTitle);
     const matchesUrl =
       rule.urlMatcher === null || rule.urlMatcher.test(state.url);
 
-    if (matchesContainer && matchesUrl) {
+    if (matchesGroup && matchesUrl) {
       debugLog("Skipping ignored tab", {
         id: state.id,
         url: state.url,
-        container: containerName,
+        group: groupTitle,
       });
       return true;
     }
@@ -532,7 +580,7 @@ async function isIgnoredTab(state) {
 
 async function handleCloseFailure(tabId, error) {
   try {
-    await browser.tabs.get(tabId);
+    await chrome.tabs.get(tabId);
   } catch (getError) {
     tabStates.delete(tabId);
     debugLog("Removed stale tab after close failure", {
@@ -543,6 +591,16 @@ async function handleCloseFailure(tabId, error) {
   }
 
   console.error(error);
+}
+
+function reportBookmarkFailure(error) {
+  updateBadge(
+    "err",
+    "#cc0000",
+    `Tab AutoClose: tabs are kept open because bookmarks cannot be saved ` +
+      `to the selected folder (${error && error.message ? error.message : error}). ` +
+      `Pick a folder in the options.`,
+  );
 }
 
 async function tabCleanUp(rule) {
@@ -565,7 +623,7 @@ async function tabCleanUp(rule) {
     trackedTabs: tabStates.size,
   }));
 
-  for (const state of tabStates.values()) {
+  for (const state of Array.from(tabStates.values())) {
     if (state.windowType !== "normal") {
       continue;
     }
@@ -582,15 +640,15 @@ async function tabCleanUp(rule) {
       continue;
     }
 
-    const containerName = rule.requiresContainerName
-      ? await ensureContainerNameForState(state)
+    const groupTitle = rule.requiresGroupTitle
+      ? await ensureGroupTitleForState(state)
       : null;
 
-    if (!matchesRuleContainer(rule, containerName)) {
-      debugLog("Skipping tab due to container mismatch", {
+    if (!matchesRuleGroup(rule, groupTitle)) {
+      debugLog("Skipping tab due to tab group mismatch", {
         id: state.id,
         url: state.url,
-        container: containerName,
+        group: groupTitle,
       });
       continue;
     }
@@ -616,7 +674,7 @@ async function tabCleanUp(rule) {
 
     candidates.push({
       state,
-      containerName,
+      groupTitle,
       idleMs,
     });
   }
@@ -651,21 +709,29 @@ async function tabCleanUp(rule) {
 
     const { state, idleMs } = candidate;
 
-    try {
-      if (typeof saveFolder === "string" && saveFolder !== "") {
-        browser.bookmarks.create({
+    if (typeof saveFolder === "string" && saveFolder !== "") {
+      try {
+        // Awaited, unlike in Firefox: a tab is only closed once its bookmark
+        // exists, so a missing folder cannot lose tabs.
+        await chrome.bookmarks.create({
           title: state.title,
           url: state.url,
           parentId: saveFolder,
         });
+      } catch (e) {
+        console.error(e);
+        reportBookmarkFailure(e);
+        return;
       }
+    }
 
+    try {
       debugLog("Closing tab", {
         id: state.id,
         url: state.url,
         idleMs,
       });
-      await browser.tabs.remove(state.id);
+      await chrome.tabs.remove(state.id);
       tabStates.delete(state.id);
       debugLog("Closed tab successfully", {
         id: state.id,
@@ -679,13 +745,45 @@ async function tabCleanUp(rule) {
   }
 }
 
+async function requestCleanupRun(ruleIndex) {
+  queuedCleanupRuleIndexes.add(ruleIndex);
+
+  if (cleanupRunInFlight) {
+    debugLog("Cleanup already running, rule queued", { ruleIndex });
+    return;
+  }
+
+  cleanupRunInFlight = true;
+  debugLog("Cleanup lock acquired", { ruleIndex });
+
+  try {
+    while (queuedCleanupRuleIndexes.size > 0) {
+      const [nextIndex] = queuedCleanupRuleIndexes;
+      queuedCleanupRuleIndexes.delete(nextIndex);
+      const rule = parsedIntervalRules[nextIndex];
+
+      if (!rule) {
+        continue;
+      }
+
+      try {
+        await tabCleanUp(rule);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+  } finally {
+    cleanupRunInFlight = false;
+  }
+}
+
 async function validateTrackedStateAgainstLiveQuery() {
   if (!debug) {
     return;
   }
 
   try {
-    const liveNormalTabs = await browser.tabs.query({
+    const liveNormalTabs = await chrome.tabs.query({
       windowType: "normal",
     });
     const trackedNormalTabs = Array.from(tabStates.values()).filter(
@@ -706,7 +804,8 @@ async function reconcileTrackedState() {
     return;
   }
 
-  const liveTabs = await browser.tabs.query({});
+  await seedWindowTypes();
+  const liveTabs = await chrome.tabs.query({});
   const liveTabsById = new Map(liveTabs.map((tab) => [tab.id, tab]));
   let corrections = 0;
 
@@ -719,21 +818,17 @@ async function reconcileTrackedState() {
       continue;
     }
 
-    const expectedWindowType = tab.windowType || "normal";
-    const expectedUrl = typeof tab.url === "string" ? tab.url : "";
     const expectedTitle = typeof tab.title === "string" ? tab.title : "";
-    const expectedCookieStoreId =
-      typeof tab.cookieStoreId === "string" ? tab.cookieStoreId : "";
 
     if (
       trackedState.windowId !== tab.windowId ||
-      trackedState.windowType !== expectedWindowType ||
-      trackedState.url !== expectedUrl ||
+      trackedState.windowType !== windowTypeOf(tab) ||
+      trackedState.url !== effectiveTabUrl(tab.url) ||
       trackedState.title !== expectedTitle ||
       trackedState.active !== (tab.active === true) ||
       trackedState.audible !== (tab.audible === true) ||
       trackedState.pinned !== (tab.pinned === true) ||
-      trackedState.cookieStoreId !== expectedCookieStoreId
+      trackedState.groupId !== groupIdOf(tab)
     ) {
       upsertTabState(tab, {
         lastActivatedAt: trackedState.lastActivatedAt,
@@ -785,27 +880,50 @@ async function reconcileTrackedState() {
   await validateTrackedStateAgainstLiveQuery();
 }
 
-function startCleanupIntervals() {
-  parsedIntervalRules.forEach((rule) => {
-    cleanupIntervalIds.push(
-      setInterval(() => {
-        tabCleanUp(rule);
-      }, rule.minIdleTimeMilliSecs),
-    );
-  });
+function alarmPeriodMinutes(rule) {
+  return Math.max(MIN_ALARM_PERIOD_MINUTES, rule.minIdleTimeMilliSecs / 60000);
 }
 
-function startReconciliationInterval() {
-  clearReconciliationInterval();
-  reconciliationIntervalId = setInterval(() => {
-    if (!autostart) {
-      return;
-    }
+function desiredAlarms(enabled, intervalRules) {
+  const desired = new Map();
 
-    reconcileTrackedState().catch((e) => {
-      console.error(e);
-    });
-  }, RECONCILIATION_INTERVAL_MS);
+  if (!enabled) {
+    return desired;
+  }
+
+  intervalRules.forEach((rule, index) => {
+    desired.set(`${CLEANUP_ALARM_PREFIX}${index}`, alarmPeriodMinutes(rule));
+  });
+  desired.set(RECONCILE_ALARM, RECONCILIATION_PERIOD_MINUTES);
+
+  return desired;
+}
+
+// Re-creating an alarm restarts its countdown, and the worker restarts far
+// more often than a long rule's interval. Alarms that already have the right
+// period are left alone so they keep their schedule.
+async function syncAlarms(desired) {
+  const existing = await chrome.alarms.getAll();
+  const kept = new Set();
+
+  for (const alarm of existing) {
+    if (desired.get(alarm.name) === alarm.periodInMinutes) {
+      kept.add(alarm.name);
+    } else {
+      await chrome.alarms.clear(alarm.name);
+    }
+  }
+
+  for (const [name, periodInMinutes] of desired) {
+    if (!kept.has(name)) {
+      await chrome.alarms.create(name, { periodInMinutes });
+    }
+  }
+
+  debugLog("Alarms synced", () => ({
+    kept: Array.from(kept),
+    created: Array.from(desired.keys()).filter((name) => !kept.has(name)),
+  }));
 }
 
 async function reloadParsedRulesFromStorage() {
@@ -817,12 +935,12 @@ async function reloadParsedRulesFromStorage() {
     await getFromStorage("string", "intervalrules_seconds_and_container_regex", ""),
     await getFromStorage("string", "intervalrules_url_regex", ""),
   );
-  containerNameCache.clear();
+  groupTitleCache.clear();
 }
 
 async function onBAClicked() {
+  await settingsApplied;
   await setToStorage("autostart", !autostart);
-  await onStorageChanged();
 }
 
 function onInstalled(details) {
@@ -830,9 +948,23 @@ function onInstalled(details) {
     return;
   }
 
-  browser.runtime.openOptionsPage().catch((e) => {
+  chrome.runtime.openOptionsPage().catch((e) => {
     console.error(e);
   });
+}
+
+async function checkSaveFolder() {
+  if (typeof saveFolder !== "string" || saveFolder === "") {
+    return true;
+  }
+
+  try {
+    await chrome.bookmarks.get(saveFolder);
+    return true;
+  } catch (e) {
+    reportBookmarkFailure(e);
+    return false;
+  }
 }
 
 async function onStorageChanged() {
@@ -841,8 +973,8 @@ async function onStorageChanged() {
   if (!settingsInitialized) {
     runtimeStarted = false;
     runtimeStateSeeded = false;
-    stopAllScheduledWork();
-    updateBadge("cfg", "gray");
+    await syncAlarms(desiredAlarms(false, []));
+    updateBadge("cfg", "#808080");
     return;
   }
 
@@ -851,7 +983,15 @@ async function onStorageChanged() {
   }
 
   autostart = await getFromStorage("boolean", "autostart", false);
-  saveFolder = await getFromStorage("string", "saveFolder", "unfiled_____");
+  const storedSaveFolder = await getFromStorage(
+    "string",
+    "saveFolder",
+    BOOKMARK_FOLDER_OTHER,
+  );
+  saveFolder = normalizeSaveFolder(storedSaveFolder);
+  if (saveFolder !== storedSaveFolder) {
+    await setToStorage("saveFolder", saveFolder);
+  }
   closeThreshold = await getFromStorage(
     "number",
     "closeThreshold",
@@ -878,27 +1018,114 @@ async function onStorageChanged() {
     parsedIntervalRules: parsedIntervalRules.length,
   }));
 
-  stopAllScheduledWork();
-
   if (!autostart) {
-    updateBadge("off", "red");
+    await syncAlarms(desiredAlarms(false, []));
+    updateBadge("off", "#cc0000");
     return;
   }
 
-  updateBadge("on", "green");
-
   if (!runtimeStateSeeded) {
+    await syncAlarms(desiredAlarms(false, []));
     console.warn("[TabAutoClose] Cleanup not started because runtime state is not seeded.");
     return;
   }
 
-  startCleanupIntervals();
-  startReconciliationInterval();
+  updateBadge("on", "#008800");
+  await checkSaveFolder();
+  await syncAlarms(desiredAlarms(true, parsedIntervalRules));
   await reconcileTrackedState();
 }
 
-function registerTabEventListeners() {
-  browser.tabs.onCreated.addListener((tab) => {
+// Storage events, the options page and the toolbar button can all ask for the
+// settings to be applied. Running them one at a time keeps alarm syncing from
+// racing itself, and tab events wait for the latest settings.
+function scheduleApplySettings() {
+  settingsApplied = settingsApplied
+    .catch(() => {})
+    .then(() => onStorageChanged())
+    .catch((e) => {
+      console.error(e);
+    });
+  return settingsApplied;
+}
+
+function whenRunning(handler) {
+  return (...args) => {
+    settingsApplied
+      .then(() => (runtimeStarted ? handler(...args) : undefined))
+      .catch((e) => {
+        console.error(e);
+      });
+  };
+}
+
+async function handleAlarm(alarm) {
+  await settingsApplied;
+
+  if (!autostart || !runtimeStateSeeded) {
+    return;
+  }
+
+  if (alarm.name === RECONCILE_ALARM) {
+    await reconcileTrackedState();
+    return;
+  }
+
+  if (alarm.name.startsWith(CLEANUP_ALARM_PREFIX)) {
+    const ruleIndex = parseInt(alarm.name.slice(CLEANUP_ALARM_PREFIX.length), 10);
+
+    if (!Number.isNaN(ruleIndex)) {
+      await requestCleanupRun(ruleIndex);
+    }
+  }
+}
+
+// Chrome only delivers the event that woke the service worker to listeners
+// that are registered synchronously, so every listener is added up front and
+// waits for the settings before it does anything.
+function registerEventListeners() {
+  chrome.runtime.onInstalled.addListener(onInstalled);
+  chrome.action.onClicked.addListener(() => {
+    onBAClicked().catch((e) => {
+      console.error(e);
+    });
+  });
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === "local") {
+      scheduleApplySettings();
+    }
+  });
+  chrome.runtime.onMessage.addListener((data) => {
+    if (data && data.cmd === "storageChanged") {
+      scheduleApplySettings();
+    }
+  });
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    handleAlarm(alarm).catch((e) => {
+      console.error(e);
+    });
+  });
+
+  chrome.windows.onCreated.addListener(
+    (win) => {
+      windowTypes.set(win.id, win.type);
+    },
+    { windowTypes: ALL_WINDOW_TYPES },
+  );
+  chrome.windows.onRemoved.addListener(
+    (windowId) => {
+      windowTypes.delete(windowId);
+    },
+    { windowTypes: ALL_WINDOW_TYPES },
+  );
+  chrome.tabGroups.onUpdated.addListener((group) => {
+    groupTitleCache.delete(group.id);
+  });
+  chrome.tabGroups.onRemoved.addListener((group) => {
+    groupTitleCache.delete(group.id);
+  });
+
+  chrome.tabs.onCreated.addListener(whenRunning((tab) => {
     const createdAt = Date.now();
     upsertTabState(tab, {
       lastActivatedAt:
@@ -908,25 +1135,23 @@ function registerTabEventListeners() {
     if (tab.active === true) {
       markTabActive(tab.id, tab.windowId, createdAt);
     }
-  });
+  }));
 
-  browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  chrome.tabs.onUpdated.addListener(whenRunning((tabId, changeInfo, tab) => {
     const existingState = tabStates.get(tabId);
 
     if (!existingState) {
-      refreshTrackedTab(tabId, "onUpdated");
-      return;
+      return refreshTrackedTab(tabId, "onUpdated");
     }
 
     const nextPatch = {
       windowId: tab && typeof tab.windowId === "number" ? tab.windowId : undefined,
-      windowType:
-        tab && typeof tab.windowType === "string" ? tab.windowType : undefined,
+      windowType: tab ? windowTypeOf(tab) : undefined,
       url:
         typeof changeInfo.url === "string"
-          ? changeInfo.url
+          ? effectiveTabUrl(changeInfo.url)
           : tab && typeof tab.url === "string"
-            ? tab.url
+            ? effectiveTabUrl(tab.url)
             : undefined,
       title:
         typeof changeInfo.title === "string"
@@ -934,12 +1159,7 @@ function registerTabEventListeners() {
           : tab && typeof tab.title === "string"
             ? tab.title
             : undefined,
-      active:
-        typeof changeInfo.active === "boolean"
-          ? changeInfo.active
-          : tab && typeof tab.active === "boolean"
-            ? tab.active
-            : undefined,
+      active: tab && typeof tab.active === "boolean" ? tab.active : undefined,
       audible:
         typeof changeInfo.audible === "boolean"
           ? changeInfo.audible
@@ -952,19 +1172,21 @@ function registerTabEventListeners() {
           : tab && typeof tab.pinned === "boolean"
             ? tab.pinned
             : undefined,
-      cookieStoreId:
-        tab && typeof tab.cookieStoreId === "string"
-          ? tab.cookieStoreId
-          : undefined,
+      groupId:
+        typeof changeInfo.groupId === "number"
+          ? changeInfo.groupId
+          : tab && typeof tab.groupId === "number"
+            ? tab.groupId
+            : undefined,
     };
 
     const mergedState = mergeTabState(existingState, nextPatch);
 
     if (
-      typeof nextPatch.cookieStoreId === "string" &&
-      nextPatch.cookieStoreId !== existingState.cookieStoreId
+      typeof nextPatch.groupId === "number" &&
+      nextPatch.groupId !== existingState.groupId
     ) {
-      mergedState.containerName = null;
+      mergedState.groupTitle = null;
     }
 
     tabStates.set(tabId, mergedState);
@@ -973,66 +1195,69 @@ function registerTabEventListeners() {
       changedKeys: Object.keys(changeInfo),
     });
 
-    if (
-      mergedState.active === true &&
-      (changeInfo.active === true || existingState.active !== true)
-    ) {
+    if (mergedState.active === true && existingState.active !== true) {
       markTabActive(tabId, mergedState.windowId, Date.now());
     }
-  });
 
-  browser.tabs.onActivated.addListener(({ tabId, windowId }) => {
+    return undefined;
+  }));
+
+  chrome.tabs.onActivated.addListener(whenRunning(({ tabId, windowId }) => {
     if (!tabStates.has(tabId)) {
-      refreshTrackedTab(tabId, "onActivated");
-      return;
+      return refreshTrackedTab(tabId, "onActivated");
     }
 
     markTabActive(tabId, windowId, Date.now());
-  });
+    return undefined;
+  }));
 
-  browser.tabs.onRemoved.addListener((tabId) => {
+  chrome.tabs.onRemoved.addListener(whenRunning((tabId) => {
     if (tabStates.delete(tabId)) {
       debugLog("State entry removed", {
         tabId,
       });
     }
-  });
+  }));
 
-  browser.tabs.onAttached.addListener((tabId, attachInfo) => {
+  // Chrome swaps in a new tab id when a prerendered page replaces a tab.
+  chrome.tabs.onReplaced.addListener(whenRunning((addedTabId, removedTabId) => {
+    const previousState = tabStates.get(removedTabId);
+    tabStates.delete(removedTabId);
+    return refreshTrackedTab(addedTabId, "onReplaced", previousState);
+  }));
+
+  chrome.tabs.onAttached.addListener(whenRunning((tabId, attachInfo) => {
     const existingState = tabStates.get(tabId);
 
     if (!existingState) {
-      refreshTrackedTab(tabId, "onAttached");
-      return;
+      return refreshTrackedTab(tabId, "onAttached");
     }
 
     tabStates.set(tabId, {
       ...existingState,
       windowId: attachInfo.newWindowId,
     });
-    refreshTrackedTab(tabId, "onAttached");
-  });
+    return refreshTrackedTab(tabId, "onAttached");
+  }));
 
-  browser.tabs.onDetached.addListener((tabId, detachInfo) => {
+  chrome.tabs.onDetached.addListener(whenRunning((tabId, detachInfo) => {
     const existingState = tabStates.get(tabId);
 
     if (!existingState) {
-      refreshTrackedTab(tabId, "onDetached");
-      return;
+      return refreshTrackedTab(tabId, "onDetached");
     }
 
     tabStates.set(tabId, {
       ...existingState,
       windowId: detachInfo.oldWindowId,
     });
-  });
+    return undefined;
+  }));
 }
 
 function resetRuntimeStateForTests() {
   closeThreshold = 7;
-  saveFolder = "unfiled_____";
-  cleanupIntervalIds = [];
-  reconciliationIntervalId = null;
+  saveFolder = BOOKMARK_FOLDER_OTHER;
   autostart = false;
   closeAllMatching = false;
   closeActive = false;
@@ -1040,12 +1265,15 @@ function resetRuntimeStateForTests() {
   closePinned = false;
   debug = false;
   tabStates.clear();
-  containerNameCache.clear();
+  groupTitleCache.clear();
+  windowTypes.clear();
   parsedIgnoreRules = [];
   parsedIntervalRules = [];
   runtimeStateSeeded = false;
-  tabEventListenersRegistered = false;
   runtimeStarted = false;
+  cleanupRunInFlight = false;
+  queuedCleanupRuleIndexes.clear();
+  settingsApplied = Promise.resolve();
 }
 
 function configureRuntimeForTests(config = {}) {
@@ -1082,35 +1310,36 @@ function configureRuntimeForTests(config = {}) {
   if (typeof config.parsedIntervalRules !== "undefined") {
     parsedIntervalRules = config.parsedIntervalRules;
   }
+  if (typeof config.windowTypes !== "undefined") {
+    windowTypes.clear();
+    Object.entries(config.windowTypes).forEach(([windowId, type]) => {
+      windowTypes.set(Number(windowId), type);
+    });
+  }
 }
 
 if (IS_NODE_TEST) {
   module.exports = {
     coerceStoredValue,
+    normalizeSaveFolder,
+    effectiveTabUrl,
     parseIgnoreRules,
     parseIntervalRules,
     buildTabState,
     mergeTabState,
     upsertTabState,
     markTabActive,
-    matchesRuleContainer,
+    matchesRuleGroup,
     tabCleanUp,
+    requestCleanupRun,
+    alarmPeriodMinutes,
+    desiredAlarms,
+    syncAlarms,
     resetRuntimeStateForTests,
     configureRuntimeForTests,
     getTrackedTabStatesForTests: () => new Map(tabStates),
   };
 } else {
-  (async () => {
-    await onStorageChanged();
-    browser.runtime.onInstalled.addListener(onInstalled);
-    browser.browserAction.onClicked.addListener(onBAClicked);
-    browser.storage.onChanged.addListener(() => {
-      onStorageChanged();
-    });
-    browser.runtime.onMessage.addListener((data) => {
-      if (data.cmd === "storageChanged") {
-        onStorageChanged();
-      }
-    });
-  })();
+  registerEventListeners();
+  scheduleApplySettings();
 }

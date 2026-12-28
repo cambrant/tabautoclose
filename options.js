@@ -1,4 +1,4 @@
-/* global browser */
+/* global chrome */
 
 const IS_NODE_TEST =
   typeof module !== "undefined" &&
@@ -300,8 +300,8 @@ function renderCloseRules() {
       },
       {
         key: "container",
-        label: "Container name",
-        placeholder: "Container name (regex)",
+        label: "Tab group",
+        placeholder: "Tab group title (regex), empty = not in a group",
       },
       {
         key: "comment",
@@ -368,7 +368,7 @@ function renderIgnoreRules(section) {
 
     const valueField =
       section === "ignoreContainer"
-        ? { key: "container", placeholder: "Container (regex)" }
+        ? { key: "container", placeholder: "Tab group title (regex)" }
         : { key: "url", placeholder: "URL (regex)" };
 
     [valueField, { key: "comment", placeholder: "Comment" }].forEach((field) => {
@@ -392,7 +392,7 @@ function renderIgnoreRules(section) {
     removeBtn.setAttribute(
       "aria-label",
       section === "ignoreContainer"
-        ? "Remove ignore container rule"
+        ? "Remove ignore tab group rule"
         : "Remove ignore URL rule",
     );
     rowEl.append(removeBtn);
@@ -437,7 +437,7 @@ function saveOptionValues(ids) {
     }
   });
   data[SETTINGS_INITIALIZED_KEY] = true;
-  return browser.storage.local.set(data);
+  return chrome.storage.local.set(data);
 }
 
 function onRuleInput(evt) {
@@ -511,7 +511,7 @@ function onRuleClick(evt) {
 function recGetFolders(node, depth = 0) {
   let out = new Map();
   if (typeof node.url !== "string") {
-    if (node.id !== "root________") {
+    if (node.id !== "0") {
       out.set(node.id, { depth: depth, title: node.title });
     }
     if (node.children) {
@@ -524,7 +524,7 @@ function recGetFolders(node, depth = 0) {
 }
 
 async function initSaveFolderSelect() {
-  const nodes = await browser.bookmarks.getTree();
+  const nodes = await chrome.bookmarks.getTree();
   let out = new Map();
   let depth = 1;
   for (const node of nodes) {
@@ -586,15 +586,15 @@ function collectOptionsFromForm() {
 }
 
 async function saveOptions() {
-  await browser.storage.local.set({
+  await chrome.storage.local.set({
     ...collectOptionsFromForm(),
     [SETTINGS_INITIALIZED_KEY]: true,
   });
-  await browser.runtime.sendMessage({ cmd: "storageChanged" });
+  await chrome.runtime.sendMessage({ cmd: "storageChanged" });
 }
 
 async function exportOptions() {
-  const config = await browser.storage.local.get(null);
+  const config = await chrome.storage.local.get(null);
   const blob = new Blob([JSON.stringify(config, null, 2)], {
     type: "application/json",
   });
@@ -628,7 +628,7 @@ function applyOptionsToForm(config) {
 }
 
 async function loadOptionsIntoForm() {
-  const config = await browser.storage.local.get(OPTION_IDS);
+  const config = await chrome.storage.local.get(OPTION_IDS);
   applyOptionsToForm(config);
 }
 
@@ -640,12 +640,12 @@ async function importOptions(file) {
     throw new Error("Imported data must be a JSON object.");
   }
 
-  await browser.storage.local.clear();
-  await browser.storage.local.set({
+  await chrome.storage.local.clear();
+  await chrome.storage.local.set({
     ...config,
     [SETTINGS_INITIALIZED_KEY]: true,
   });
-  await browser.runtime.sendMessage({ cmd: "storageChanged" });
+  await chrome.runtime.sendMessage({ cmd: "storageChanged" });
   await loadOptionsIntoForm();
 }
 
@@ -657,7 +657,7 @@ function onChange(evt) {
   const value = getElementValue(el);
   obj[id] = value;
   obj[SETTINGS_INITIALIZED_KEY] = true;
-  browser.storage.local
+  chrome.storage.local
     .set(obj)
     .then(() => showStatus(""))
     .catch((e) => {
@@ -674,7 +674,7 @@ async function onLoad() {
   }
 
   // Show "Close active tabs" only in Firefox (getBrowserInfo is Firefox-only)
-  if (typeof browser.runtime.getBrowserInfo === "function") {
+  if (typeof chrome.runtime.getBrowserInfo === "function") {
     document.getElementById("closeActiveLabel").hidden = false;
   }
 
