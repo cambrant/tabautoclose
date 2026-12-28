@@ -527,3 +527,82 @@ test("tabCleanUp looks up the container even when the current rule lists need no
   assert.deepEqual(removedTabIds, [52]);
   assert.equal(background.getTrackedTabStatesForTests().has(51), true);
 });
+
+test("tabCleanUp keeps tabs open and shows an error when the bookmark cannot be saved", async () => {
+  const events = [];
+  const badge = {};
+
+  global.browser = {
+    bookmarks: {
+      create(payload) {
+        events.push(["bookmark", payload.url]);
+        return Promise.reject(new Error("Invalid bookmark parent"));
+      },
+    },
+    browserAction: {
+      setBadgeText({ text }) {
+        badge.text = text;
+      },
+      setBadgeBackgroundColor({ color }) {
+        badge.color = color;
+      },
+      setTitle({ title }) {
+        badge.title = title;
+      },
+    },
+    tabs: {
+      remove(tabId) {
+        events.push(["remove", tabId]);
+        return Promise.resolve();
+      },
+      get() {
+        return Promise.reject(new Error("unexpected tabs.get"));
+      },
+    },
+  };
+
+  background.configureRuntimeForTests({
+    autostart: true,
+    runtimeStateSeeded: true,
+    closeThreshold: 0,
+    saveFolder: "deleted-folder",
+  });
+
+  background.upsertTabState({
+    id: 61,
+    windowId: 1,
+    url: "https://first.example",
+    active: false,
+  }, { lastActivatedAt: 1000 });
+  background.upsertTabState({
+    id: 62,
+    windowId: 1,
+    url: "https://second.example",
+    active: false,
+  }, { lastActivatedAt: 2000 });
+
+  const originalNow = Date.now;
+  const originalConsoleError = console.error;
+  Date.now = () => 100000;
+  console.error = () => {};
+
+  try {
+    await background.tabCleanUp({
+      minIdleTimeMilliSecs: 1000,
+      containerNameMatcher: null,
+      urlMatcher: /example/,
+      requiresContainerName: false,
+    });
+  } finally {
+    Date.now = originalNow;
+    console.error = originalConsoleError;
+    delete global.browser;
+  }
+
+  // The pass stops at the first failure instead of trying every tab.
+  assert.deepEqual(events, [["bookmark", "https://first.example"]]);
+  assert.equal(badge.text, "err");
+  assert.match(badge.title, /Invalid bookmark parent/);
+  assert.equal(background.getTrackedTabStatesForTests().has(61), true);
+  assert.equal(background.getTrackedTabStatesForTests().has(62), true);
+});

@@ -53,12 +53,16 @@ function debugLog(message, details) {
   }
 }
 
-function updateBadge(text, color) {
+function updateBadge(text, color, title = null) {
   browser.browserAction.setBadgeText({
     text,
   });
   browser.browserAction.setBadgeBackgroundColor({
     color,
+  });
+  // null restores the default tooltip after an error message.
+  browser.browserAction.setTitle({
+    title,
   });
 }
 
@@ -534,6 +538,16 @@ async function handleCloseFailure(tabId, error) {
   console.error(error);
 }
 
+function reportBookmarkFailure(error) {
+  updateBadge(
+    "err",
+    "red",
+    `Tab AutoClose: tabs are kept open because bookmarks cannot be saved ` +
+      `to the selected folder (${error && error.message ? error.message : error}). ` +
+      `Pick a folder in the options.`,
+  );
+}
+
 async function tabCleanUp(rule) {
   if (!autostart || !runtimeStateSeeded) {
     return;
@@ -640,15 +654,23 @@ async function tabCleanUp(rule) {
 
     const { state, idleMs } = candidate;
 
-    try {
-      if (typeof saveFolder === "string" && saveFolder !== "") {
-        browser.bookmarks.create({
+    if (typeof saveFolder === "string" && saveFolder !== "") {
+      try {
+        // A tab is only closed once its bookmark exists, so a deleted or
+        // invalid folder cannot lose tabs.
+        await browser.bookmarks.create({
           title: state.title,
           url: state.url,
           parentId: saveFolder,
         });
+      } catch (e) {
+        console.error(e);
+        reportBookmarkFailure(e);
+        return;
       }
+    }
 
+    try {
       debugLog("Closing tab", {
         id: state.id,
         url: state.url,
